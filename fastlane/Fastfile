@@ -1,0 +1,177 @@
+# This file contains the fastlane.tools configuration
+# You can find the documentation at https://docs.fastlane.tools
+#
+# For a list of all available actions, check out
+#
+#     https://docs.fastlane.tools/actions
+#
+# For a list of all available plugins, check out
+#
+#     https://docs.fastlane.tools/plugins/available-plugins
+#
+
+# Uncomment the line if you want fastlane to automatically update itself
+# update_fastlane
+
+default_platform(:android)
+
+platform :android do
+  desc "Runs all the tests"
+  lane :test do
+    gradle(task: "test", project_dir: "android")
+  end
+
+  desc "Build release APK with signing"
+  lane :build_apk do
+    project_root = File.expand_path("..", Dir.pwd)
+
+    # Check Kotlin plugin in settings.gradle.kts
+    settings_path = File.join(project_root, "android", "settings.gradle.kts")
+    settings_content = File.read(settings_path)
+
+    unless settings_content.include?("org.jetbrains.kotlin.android")
+      UI.user_error!("Project uses Java, not Kotlin. Aborting — Kotlin is required.")
+    end
+
+    required_kotlin_version = "2.2.0"
+    kotlin_match = settings_content.match(/id\("org\.jetbrains\.kotlin\.android"\)\s+version\s+"([\d.]+)"/)
+    if kotlin_match
+      current_version = kotlin_match[1]
+      if current_version != required_kotlin_version
+        UI.message("Kotlin version is #{current_version}, updating to #{required_kotlin_version}...")
+        updated_settings = settings_content.gsub(
+          /id\("org\.jetbrains\.kotlin\.android"\)\s+version\s+"[\d.]+"/,
+          "id(\"org.jetbrains.kotlin.android\") version \"#{required_kotlin_version}\""
+        )
+        File.write(settings_path, updated_settings)
+        UI.success("Kotlin version updated to #{required_kotlin_version}")
+      else
+        UI.success("Kotlin version is already #{required_kotlin_version}")
+      end
+    end
+
+    keystore_path = File.join(project_root, "android", "upload-keystore.jks")
+    key_properties_path = File.join(project_root, "android", "key.properties")
+    store_password = "android"
+    key_password = "android"
+    key_alias = "upload"
+
+    # Generate keystore if it doesn't exist
+    unless File.exist?(keystore_path)
+      UI.message("Generating upload keystore...")
+      sh(
+        "keytool", "-genkey", "-v",
+        "-keystore", keystore_path,
+        "-keyalg", "RSA",
+        "-keysize", "2048",
+        "-validity", "10000",
+        "-alias", key_alias,
+        "-storepass", store_password,
+        "-keypass", key_password,
+        "-dname", "CN=Auto SMS, OU=Dev, O=Dev, L=Unknown, ST=Unknown, C=US"
+      )
+      UI.success("Keystore created at #{keystore_path}")
+    end
+
+    # Create key.properties
+    File.write(key_properties_path, <<~PROPS)
+      storePassword=#{store_password}
+      keyPassword=#{key_password}
+      keyAlias=#{key_alias}
+      storeFile=#{keystore_path}
+    PROPS
+    UI.success("key.properties created")
+
+    # Patch build.gradle.kts to use key.properties for release signing
+    build_gradle_path = File.join(project_root, "android", "app", "build.gradle.kts")
+    build_gradle = File.read(build_gradle_path)
+
+    unless build_gradle.include?("keystoreProperties")
+      patched = build_gradle
+        .sub(
+          /^(plugins \{.*?\})/m,
+          "import java.util.Properties\nimport java.io.FileInputStream\n\n\\1\n\n" \
+          "val keystoreProperties = Properties()\n" \
+          "val keystorePropertiesFile = rootProject.file(\"key.properties\")\n" \
+          "if (keystorePropertiesFile.exists()) {\n" \
+          "    keystoreProperties.load(FileInputStream(keystorePropertiesFile))\n" \
+          "}"
+        )
+        .sub(
+          /buildTypes \{.*?release \{.*?\}\s*\}/m,
+          "signingConfigs {\n" \
+          "        create(\"release\") {\n" \
+          "            keyAlias = keystoreProperties[\"keyAlias\"] as String\n" \
+          "            keyPassword = keystoreProperties[\"keyPassword\"] as String\n" \
+          "            storeFile = keystoreProperties[\"storeFile\"]?.let { file(it) }\n" \
+          "            storePassword = keystoreProperties[\"storePassword\"] as String\n" \
+          "        }\n" \
+          "    }\n" \
+          "    buildTypes {\n" \
+          "        release {\n" \
+          "            signingConfig = signingConfigs.getByName(\"release\")\n" \
+          "        }\n" \
+          "    }"
+        )
+      File.write(build_gradle_path, patched)
+      UI.success("build.gradle.kts patched with release signing config")
+    end
+
+    # Add 16KB page size support to AndroidManifest.xml (required for Android 15+ on Google Play)
+    manifest_path = File.join(project_root, "android", "app", "src", "main", "AndroidManifest.xml")
+    manifest_content = File.read(manifest_path)
+
+    unless manifest_content.include?("android.app.16kbPagesEnabled")
+      patched_manifest = manifest_content.sub(
+        "</application>",
+        "        <!-- Support for 16 KB page sizes (required for Android 15+ apps on Google Play) -->\n" \
+        "        <property\n" \
+        "            android:name=\"android.app.16kbPagesEnabled\"\n" \
+        "            android:value=\"true\" />\n" \
+        "    </application>"
+      )
+      File.write(manifest_path, patched_manifest)
+      UI.success("AndroidManifest.xml patched with 16KB page size support")
+    else
+      UI.success("AndroidManifest.xml already has 16KB page size support")
+    end
+
+    # Build release APK and AAB
+    Dir.chdir(project_root) do
+      sh("flutter", "clean")
+      sh("flutter", "pub", "get")
+      sh("flutter", "build", "apk", "--release")
+      sh("flutter", "build", "appbundle", "--release")
+    end
+
+    apk_path = File.join(project_root, "build", "app", "outputs", "flutter-apk", "app-release.apk")
+    aab_path = File.join(project_root, "build", "app", "outputs", "bundle", "release", "app-release.aab")
+    UI.success("Release APK built: #{apk_path}")
+    UI.success("Release AAB built: #{aab_path}")
+
+    # Copy artifacts to Bitrise deploy directory (auto-picked up as artifacts)
+    if ENV["BITRISE_DEPLOY_DIR"]
+      sh("cp", apk_path, "#{ENV['BITRISE_DEPLOY_DIR']}/")
+      sh("cp", aab_path, "#{ENV['BITRISE_DEPLOY_DIR']}/")
+      sh("cp", keystore_path, "#{ENV['BITRISE_DEPLOY_DIR']}/")
+      UI.success("APK, AAB and keystore copied to BITRISE_DEPLOY_DIR")
+    else
+      UI.important("BITRISE_DEPLOY_DIR not set — skipping deploy copy")
+    end
+  end
+
+  desc "Submit a new Beta Build to Crashlytics Beta"
+  lane :beta do
+    gradle(task: "clean assembleRelease", project_dir: "android")
+    crashlytics
+
+    # sh "your_script.sh"
+    # You can also use other beta testing services here
+  end
+
+  desc "Deploy a new version to the Google Play"
+  lane :deploy do
+    gradle(task: "clean assembleRelease", project_dir: "android")
+    upload_to_play_store
+  end
+end
